@@ -5,8 +5,9 @@ import unittest
 from types import SimpleNamespace
 
 from live_session import (Connection, MicTurn, PLAYBACK_TAIL, PublicSpeech, Reply,
-                          clean_query, confirms_interruption, demo_tool, is_backchannel, lead_cut,
-                          requested_search, should_interrupt, split_lead, tool_calls,
+                          SearchCache, clean_query, confirms_interruption, demo_tool,
+                          is_backchannel, lead_cut, requested_search, search_key,
+                          should_interrupt, split_lead, stop_only, tool_calls,
                           tools_for_turn)
 from tavily_search import WEB_SEARCH, plain
 
@@ -187,6 +188,25 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(live_query('Who won the match yesterday', day),
                          'Who won the match yesterday 5 December 2026')
 
+    def test_a_question_that_names_its_date_keeps_it(self):
+        """v1 run: "...Bitcoin in US dollar on 4th December" was searched as
+        "... on 4th December 6 December 2026", so Tavily answered about the wrong day
+        and Aiden said he had no rate for a date nobody asked about."""
+        from datetime import date
+        from live_session import live_query
+        day = date(2026, 12, 6)
+        for text, want in (
+                # live_head drops the leading article, as it already did before.
+                ('the exchange rate of Bitcoin in US dollar on 4th December',
+                 'exchange rate of Bitcoin in US dollar on 4th December 2026'),
+                ('fourth december bitcoin exchange rate in us dollar',
+                 'fourth december bitcoin exchange rate in us dollar 2026'),
+                ('Tesla closing price on December 3rd 2026',
+                 'Tesla closing price on December 3rd 2026')):
+            with self.subTest(text=text):
+                self.assertEqual(live_query(text, day), want)
+                self.assertNotIn('6 December 2026', live_query(text, day))
+
     def test_live_searches_use_the_deeper_tavily_mode(self):
         from live_session import needs_live_data
         from tavily_search import TavilySearch
@@ -215,6 +235,113 @@ class ToolTests(unittest.TestCase):
             with self.subTest(phrase=phrase):
                 self.assertFalse(is_backchannel(phrase))
                 self.assertTrue(confirms_interruption(phrase))
+
+
+class SearchKeyTests(unittest.TestCase):
+    """v1 run: the same question searched twice. The key folds the wordings together."""
+
+    def test_the_two_wordings_from_the_v1_run_share_a_key(self):
+        pairs = [
+            ("exchange rate of US dollar to BDT 6 December 2026",
+             "exchange rate of us dollar to bdt 6 December 2026"),
+            ("Can you tell me what is the today's exchange rate of US dollar to BDT?",
+             "okay what is the today's exchange rate of us dollar to bdt"),
+            ("what is the fourth december bitcoin exchange rate in us dollar",
+             "what is the exchange rate of Bitcoin in US dollar on 4th December"),
+            ('the price of gold today', "what's the gold price right now"),
+        ]
+        for a, b in pairs:
+            with self.subTest(a=a):
+                self.assertEqual(search_key(a), search_key(b))
+                self.assertTrue(search_key(a))
+
+    def test_different_questions_keep_different_keys(self):
+        different = [
+            ('exchange rate of US dollar to BDT', 'exchange rate of US dollar to PHP'),
+            ('usd to bdt', 'bdt to usd'),                      # direction matters
+            ('bitcoin price on 4th December', 'bitcoin price on 3rd December'),
+            ('the price of gold today', 'the price of silver today'),
+            ("today's dollar rate in Bangladesh", "today's dollar rate in India"),
+        ]
+        for a, b in different:
+            with self.subTest(a=a, b=b):
+                self.assertNotEqual(search_key(a), search_key(b))
+
+    def test_every_way_of_saying_today_is_one_question(self):
+        from datetime import date
+        day = date(2026, 12, 6)
+        base = search_key('bitcoin price today', day)
+        for text in ("what's the bitcoin price right now", 'bitcoin price at the moment',
+                     'the current bitcoin price', 'bitcoin price currently',
+                     'bitcoin price on 6 December 2026'):
+            with self.subTest(text=text):
+                self.assertEqual(search_key(text, day), base)
+
+    def test_today_resolves_against_the_session_date(self):
+        from datetime import date
+        day = date(2026, 12, 6)
+        self.assertEqual(search_key("today's bitcoin price", day),
+                         search_key('bitcoin price on 6 December', day))
+        self.assertEqual(search_key('bitcoin price yesterday', day),
+                         search_key('bitcoin price on December 5th', day))
+        self.assertNotEqual(search_key("today's bitcoin price", day),
+                            search_key('bitcoin price yesterday', day))
+
+    def test_a_follow_up_topic_is_part_of_the_key(self):
+        self.assertEqual(search_key('in India — topic: dollar rate in Bangladesh'),
+                         search_key('in India — topic: dollar rate in Bangladesh'))
+        self.assertNotEqual(search_key('in India — topic: dollar rate in Bangladesh'),
+                            search_key('in Nepal — topic: dollar rate in Bangladesh'))
+
+
+class SearchCacheTests(unittest.TestCase):
+    OK = {'source': 'tavily', 'status': 'ok', 'answer': '1 USD = 125.67 BDT'}
+
+    def cache(self, **kw):
+        self.now = 0.0
+        return SearchCache(clock=lambda: self.now, **kw)
+
+    def test_a_repeated_question_is_served_from_the_first_result(self):
+        c = self.cache()
+        entry, key = c.get("exchange rate of US dollar to BDT 6 December 2026")
+        self.assertIsNone(entry)
+        c.put(key, 'exchange rate of US dollar to BDT 6 December 2026', self.OK)
+        entry, _ = c.get('exchange rate of us dollar to bdt 6 December 2026')
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry['result'], self.OK)
+        self.assertEqual(c.hits, 1)
+
+    def test_failures_are_never_remembered(self):
+        c = self.cache()
+        for bad in ({'status': 'error', 'reason': 'HTTP 500'},
+                    {'status': 'no_match'}, None, 'not a dict'):
+            with self.subTest(bad=bad):
+                _entry, key = c.get('bitcoin price today')
+                self.assertIsNone(c.put(key, 'bitcoin price today', bad))
+                self.assertIsNone(c.get('bitcoin price today')[0])
+
+    def test_entries_expire_only_when_a_ttl_is_set(self):
+        c = self.cache(ttl=60)
+        _e, key = c.get('gold price today')
+        c.put(key, 'gold price today', self.OK)
+        self.now = 59
+        self.assertIsNotNone(c.get('gold price today')[0])
+        self.now = 61
+        self.assertIsNone(c.get('gold price today')[0])
+        forever = self.cache(ttl=0)
+        _e, key = forever.get('gold price today')
+        forever.put(key, 'gold price today', self.OK)
+        self.now = 10 ** 6
+        self.assertIsNotNone(forever.get('gold price today')[0])
+
+    def test_the_oldest_entry_is_evicted_past_the_limit(self):
+        c = self.cache(limit=2)
+        for n in (1, 2, 3):
+            _e, key = c.get(f'price of thing{n} today')
+            c.put(key, f'price of thing{n} today', self.OK)
+        self.assertEqual(len(c.entries), 2)
+        self.assertIsNone(c.get('price of thing1 today')[0])
+        self.assertIsNotNone(c.get('price of thing3 today')[0])
 
 
 def stream(text, speech):
@@ -269,6 +396,22 @@ class InterruptRuleTests(unittest.TestCase):
             for text in ('Okay, okay.', 'Mm-hm.', 'Yeah, right.', 'Okay but', 'Thank you.', ''):
                 with self.subTest(text=text, ctrl=ctrl):
                     self.assertFalse(should_interrupt(text, ctrl))
+
+    def test_okay_stop_is_a_stop_not_a_fragment(self):
+        """v1 run: "Okay, stop." was not matched (the leading "okay" broke the
+        fullmatch), so the fast path let Aiden talk on; it was then held as filler and
+        answered with "Got it. I'll stop there." once the hold expired."""
+        for text in ('Okay, stop.', 'okay stop', 'Stop.', 'please stop',
+                     'yeah, stop it', 'ok, hold on', 'Stop talking.'):
+            with self.subTest(text=text):
+                self.assertTrue(stop_only(text))
+                self.assertTrue(should_interrupt(text, '<|continue|>'))
+                self.assertTrue(should_interrupt(text, None))
+        # A stop word that opens a real request is not a bare stop.
+        for text in ('Wait.', 'Wait, actually', 'stop and tell me about Rome',
+                     'okay what is your name', 'Okay, thank you.'):
+            with self.subTest(text=text):
+                self.assertFalse(stop_only(text))
 
     def test_continue_prosody_raises_the_bar(self):
         self.assertFalse(should_interrupt('That is interesting', '<|continue|>'))
@@ -326,6 +469,122 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await task)
         self.assertFalse(r.messages)
         self.assertFalse(any(event.get('stage') == 'ready' for event in sent))
+
+    def searching_connection(self, queries, sent):
+        """A Connection whose web_search records every query it is actually asked for."""
+        async def send(data):
+            sent.append(data)
+
+        async def search(query):
+            queries.append(query)
+            return {'source': 'tavily', 'status': 'ok', 'query': query,
+                    'answer': '1 USD = 125.67 BDT on 2 December 2026',
+                    'results': [{'title': 'rates', 'url': 'https://example.org/usd-bdt',
+                                 'excerpt': '1 USD = 125.67 BDT'}]}
+
+        return Connection(SimpleNamespace(web_search=search),
+                          SimpleNamespace(closed=False, send_json=send))
+
+    async def test_the_same_question_is_searched_once_per_conversation(self):
+        """v1 run: "...exchange rate of US dollar to BDT" was asked twice and Tavily was
+        called twice (the second time it answered from their own cache in 73 ms, still
+        billed). The second turn must reuse the first result."""
+        queries, sent = [], []
+        c = self.searching_connection(queries, sent)
+        first = c.reply = Reply(1, "Can you tell me what is the today's exchange rate "
+                                   'of US dollar to BDT?')
+        call = {'type': 'function', 'function': {
+            'name': 'web_search',
+            'arguments': {'query': 'exchange rate of US dollar to BDT 6 December 2026'}}}
+        results = await c.resolve_tools(first, [call])
+        self.assertEqual(len(queries), 1)
+        self.assertEqual(results[0]['status'], 'ok')
+
+        second = c.reply = Reply(2, "okay what is the today's exchange rate of us dollar to bdt")
+        entry, key = c.searches.get('exchange rate of us dollar to bdt 6 December 2026')
+        self.assertIsNotNone(entry, 'the repeated wording must hit the cache')
+        repeat = {'type': 'function', 'function': {
+            'name': 'web_search',
+            'arguments': {'query': 'exchange rate of us dollar to bdt 6 December 2026'}}}
+        again = await c.reuse_search(second, repeat, entry)
+        self.assertEqual(len(queries), 1, 'no second Tavily call')
+        self.assertEqual(again[0], results[0], 'the same sources are reused')
+        # The turn still carries the tool context, so the answer comes from the sources.
+        self.assertEqual([m['role'] for m in second.messages], ['assistant', 'tool'])
+        ready = [e for e in sent if e.get('type') == 'tool' and e.get('stage') == 'ready']
+        self.assertTrue(ready[-1]['cached'])
+
+    async def test_a_model_issued_repeat_search_also_reuses_the_result(self):
+        queries, sent = [], []
+        c = self.searching_connection(queries, sent)
+        call = {'type': 'function', 'function': {'name': 'web_search',
+                                                 'arguments': {'query': 'bitcoin price today'}}}
+        c.reply = r = Reply(1, 'bitcoin price today')
+        await c.resolve_tools(r, [call])
+        c.reply = r2 = Reply(2, "what's the bitcoin price right now")
+        same = {'type': 'function', 'function': {
+            'name': 'web_search', 'arguments': {'query': "what's the bitcoin price right now"}}}
+        await c.resolve_tools(r2, [same])
+        self.assertEqual(len(queries), 1)
+
+    async def test_a_different_question_still_searches(self):
+        queries, sent = [], []
+        c = self.searching_connection(queries, sent)
+        for n, query in enumerate(('exchange rate of US dollar to BDT 6 December 2026',
+                                   'exchange rate of US dollar to PHP 6 December 2026'), 1):
+            c.reply = r = Reply(n, query)
+            await c.resolve_tools(r, [{'type': 'function', 'function': {
+                'name': 'web_search', 'arguments': {'query': query}}}])
+        self.assertEqual(len(queries), 2)
+
+    async def test_an_explicit_refresh_bypasses_the_cache(self):
+        from live_session import FORCE_REFRESH
+        for text in ('search again for the dollar rate', 'can you check again',
+                     'please refresh the bitcoin price', 'do a new search for gold'):
+            with self.subTest(text=text):
+                self.assertTrue(FORCE_REFRESH.search(text))
+        for text in ('what is the dollar rate today', 'tell me about Bitcoin again later'):
+            with self.subTest(text=text):
+                self.assertIsNone(FORCE_REFRESH.search(text))
+
+    async def test_a_refresh_replaces_the_entry_it_refreshes(self):
+        """"check again the dollar rate" must not be searched as "again ..." and must
+        overwrite the first result, not sit beside it under a second key."""
+        from live_session import strip_refresh
+        self.assertEqual(strip_refresh('check again the dollar rate to taka'),
+                         'dollar rate to taka')
+        self.assertEqual(strip_refresh('refresh the bitcoin price'), 'bitcoin price')
+        self.assertNotIn('again', strip_refresh('search again for gold prices'))
+        self.assertEqual(search_key(strip_refresh('check again the dollar rate to taka')),
+                         search_key('the dollar rate to taka'))
+        # The refreshed result lands on the original key, so the stale one is gone.
+        cache = SearchCache(clock=lambda: 0.0)
+        _e, first = cache.get('exchange rate of US dollar to BDT')
+        cache.put(first, 'exchange rate of US dollar to BDT', {'status': 'ok', 'answer': 'old'})
+        again = search_key(strip_refresh('check again the dollar rate to taka'))
+        self.assertEqual(again, first)
+        cache.put(again, 'dollar rate to taka', {'status': 'ok', 'answer': 'new'})
+        self.assertEqual(len(cache.entries), 1)
+        self.assertEqual(cache.get('usd to bdt')[0]['result']['answer'], 'new')
+
+    async def test_a_failed_search_is_retried_next_time(self):
+        queries, sent = [], []
+
+        async def send(data):
+            sent.append(data)
+
+        async def search(query):
+            queries.append(query)
+            return {'source': 'tavily', 'status': 'error', 'reason': 'HTTP 500'}
+
+        c = Connection(SimpleNamespace(web_search=search),
+                       SimpleNamespace(closed=False, send_json=send))
+        call = {'type': 'function', 'function': {'name': 'web_search',
+                                                 'arguments': {'query': 'gold price today'}}}
+        for n in (1, 2):
+            c.reply = r = Reply(n, 'gold price today')
+            await c.resolve_tools(r, [call])
+        self.assertEqual(len(queries), 2)
 
     async def test_backchannel_then_correction(self):
         out = []
@@ -566,6 +825,20 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(begun, [])
         self.assertFalse(reply.cancelled.is_set())
         self.assertIs(c.reply, reply)
+
+    async def test_a_stop_request_cancels_and_is_never_answered(self):
+        """The whole v1 sequence: "Okay, stop." during a reply must cut it and stay
+        silent, instead of being held and then answered."""
+        c, out, begun = self.fragment_conn(['Okay, stop.'])
+        old = c.reply = Reply(1, 'hey how are you doing')
+        old.chunks = {1: "I'm doing well,"}
+        old.playing.add(1)
+        await c.transcribe(b'\x00\x00', MicTurn(time.monotonic(), old), 0)
+        self.assertTrue(old.cancelled.is_set())
+        self.assertIsNone(c.reply)
+        self.assertEqual(begun, [])
+        self.assertIsNone(c.fragment)        # not held, so nothing can expire into a turn
+        self.assertEqual(out[-1]['source'], 'stop request')
 
     async def test_lone_fragments_after_the_hold(self):
         import live_session

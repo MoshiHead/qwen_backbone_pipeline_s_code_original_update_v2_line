@@ -50,6 +50,14 @@ MOSHI_SRC = os.environ.get('AIDEN_MOSHI_SRC',
                           '/workspace/speech_comparison/src/personaplex')
 SR = 24000
 FRAME_RATE = 12.5
+# v1 run: "US dollar to BDT" came back as "US dollar to PGT", and the search went to the
+# Philippine peso. Currency codes are spelled out letter by letter and Whisper has little
+# context for them, so the final transcript gets a short hotword list. Set
+# AIDEN_ASR_HOTWORDS to replace it, or to an empty string to switch it off.
+ASR_HOTWORDS = os.environ.get(
+    'AIDEN_ASR_HOTWORDS',
+    'Aiden, USD, BDT, taka, Bangladesh, Bitcoin, BTC, Ethereum, ETH, '
+    'EUR, GBP, INR, PKR, JPY, exchange rate').strip()
 MIMI_CHUNK = 1920 * 10
 # GPU log names for each request op (logs/gpu/<run>/voice-<lane>.log).
 OP_NAMES = {'tts': 'tts: Qwen3-TTS synthesis', 'asr': 'asr: Whisper + Mimi prosody',
@@ -282,10 +290,19 @@ def main():
                                           'vad': gate_info, 'ms': round((time.time() - t0) * 1000, 1)}),
                               flush=True)
                         continue
-                segs, _ = asr.transcribe(mono, beam_size=1, language='en',
-                                          vad_filter=False,
-                                          condition_on_previous_text=False,
-                                          word_timestamps=op == 'asr')
+                options = {'beam_size': 1, 'language': 'en', 'vad_filter': False,
+                           'condition_on_previous_text': False,
+                           'word_timestamps': op == 'asr'}
+                if op == 'asr' and ASR_HOTWORDS:
+                    # Only the final transcript: the partial is a barge-in probe where
+                    # speed matters more than a currency code, and older faster-whisper
+                    # builds do not accept the argument at all.
+                    try:
+                        segs, _ = asr.transcribe(mono, hotwords=ASR_HOTWORDS, **options)
+                    except TypeError:
+                        segs, _ = asr.transcribe(mono, **options)
+                else:
+                    segs, _ = asr.transcribe(mono, **options)
                 segs = list(segs)
                 # Confidence detail for the conversation log. Whisper invents
                 # "Thank you." / "you" on near-silent audio, and these three numbers

@@ -58,6 +58,11 @@ PAUSE_READ, PAUSE_MIN_VOICE = int(.25 * RATE), int(.11 * RATE)
 ACK_WORD = r'(?:ok(?:ay)?|(?:m+\s*h+m+|m{2,})|uh\s*huh|yeah|yep|yup|right|sure|thanks|thank you|got it|I see)'
 BACKCHANNEL = re.compile(rf'{ACK_WORD}(?:\s+{ACK_WORD})*', re.I)
 STOP_REQUEST = re.compile(r'(?:stop|wait|hold on|one second|just a second)', re.I)
+# A phrase that can only mean "be quiet", never the start of a new request. "Wait." is
+# excluded on purpose: it usually opens "Wait, actually, tell me about Rome".
+DECISIVE_STOP = re.compile(r'(?:stop(?:\s+(?:it|that|there|talking|speaking|please))?|'
+                           r'be\s+quiet|quiet|shut\s+up|hold\s+on|one\s+second|'
+                           r'just\s+a\s+second)', re.I)
 # Words that open a floor grab: "wait, ...", "no, Paris", "actually, ...", "sorry, ...".
 INTERRUPT_LEAD = re.compile(r'^(?:wait|stop|hold on|hang on|sorry|excuse me|no|nope|actually|'
                             r'but|instead|let me|can you|could you|what about|how about)\b', re.I)
@@ -126,6 +131,20 @@ DATE_FOLLOWUP = re.compile(
 DEICTIC = re.compile(r'\b(?:this|that|these|those|it|its|them|they|their)\b', re.I)
 NO_WEB = re.compile(r"\b(?:(?:do not|don['’]t|no)\s+(?:new\s+)?(?:search|look up|use the web)|"
                     r'without (?:searching|looking it up))\b', re.I)
+# v1 run: the same question ("today's exchange rate of US dollar to BDT") was asked twice
+# and searched twice; the second Tavily call returned the identical answer from their own
+# cache in 73 ms, but it still cost credits and still spoke "I'll check the web." again.
+# An explicit re-check must still be possible, so these phrases bypass the session cache.
+FORCE_REFRESH = re.compile(
+    r'\b(?:search|check|look(?:\s+it)?\s*up|try)\s+(?:it\s+|that\s+|them\s+|this\s+)?again\b|'
+    r'\b(?:again|re)[-\s]?(?:search|check)\b|\brefresh\b|\bre-?run\s+the\s+search\b|'
+    r'\b(?:new|another|fresh)\s+search\b|\bup[-\s]?to[-\s]?the[-\s]?(?:minute|second)\b|'
+    r'\b(?:check|search)\s+(?:it\s+)?(?:one\s+more\s+time|once\s+more)\b', re.I)
+# "check again the dollar rate" must search for "the dollar rate", and must land on the
+# same cache key as the first ask, so the refreshed answer replaces the stale one.
+REFRESH_WORDS = re.compile(
+    r'\b(?:again|re-?search|re-?check|refresh|re-?run|one\s+more\s+time|once\s+more|'
+    r'(?:new|another|fresh)\s+search)\b', re.I)
 
 # ---- Live data -----------------------------------------------------------------------
 # Regression: "What is the today's dollar rate in Bangladesh?" matched none of the fresh
@@ -196,10 +215,27 @@ def is_backchannel(text):
     return BACKCHANNEL.fullmatch(utterance_text(text)) is not None
 
 
+def stop_only(text):
+    """True for an unambiguous stop request, with or without leading politeness.
+
+    v1 run: "Okay, stop." was not recognised (the leading "okay" broke the fullmatch),
+    so the fast path let Aiden talk on; the words were then held as filler and, because
+    "okay" is an answer word, answered with "Got it. I'll stop there."
+
+    "Wait." is deliberately NOT included: it is usually the opening of "Wait, actually,
+    tell me about Rome", which the fragment hold joins. Only phrases that cannot start
+    a request count here.
+    """
+    normalized = utterance_text(text)
+    content = re.sub(rf'^(?:(?:please|just|can you|could you|{ACK_WORD})\s+)+', '',
+                     normalized, flags=re.I).strip()
+    return bool(DECISIVE_STOP.fullmatch(content))
+
+
 def confirms_interruption(text):
     """Require lexical evidence before turning a speculative YIELD into a stop."""
     normalized = utterance_text(text)
-    if STOP_REQUEST.fullmatch(normalized):
+    if STOP_REQUEST.fullmatch(normalized) or stop_only(text):
         return True
     if not normalized or BACKCHANNEL.fullmatch(normalized):
         return False
@@ -248,7 +284,7 @@ def should_interrupt(text, control=None):
     normalized = utterance_text(text)
     if not normalized or BACKCHANNEL.fullmatch(normalized):
         return False
-    if STOP_REQUEST.fullmatch(normalized):
+    if STOP_REQUEST.fullmatch(normalized) or stop_only(text):
         return True
     if not confirms_interruption(text):
         return False
@@ -304,6 +340,24 @@ def clean_query(text, limit=256):
             break
         query = stripped
     return query[:limit].strip()
+
+
+def strip_refresh(query):
+    """Drop "again"/"refresh" scaffolding from a query before it is sent or keyed.
+
+    "can you check again the dollar rate to taka" must search for "dollar rate to taka"
+    and land on the SAME key as the first ask, so the fresh result replaces the stale
+    entry instead of creating a second one under "again ...".
+    """
+    original = str(query or '').strip()
+    cleaned = re.sub(r'\s{2,}', ' ', REFRESH_WORDS.sub(' ', original)).strip(' .,:?!')
+    # Removing "again" strands the verb it belonged to: "check again the rate" -> "check
+    # the rate". A leading bare search verb is scaffolding, not part of the topic.
+    cleaned = re.sub(r'^\s*(?:(?:can|could|would|will)\s+you\s+)?'
+                     r'(?:please\s+)?(?:search|check|look\s*up|look|find|google|do|run)\b'
+                     r'(?:\s+(?:for|up|on|at|me|it|that|this))*\s*', '', cleaned, flags=re.I)
+    cleaned = re.sub(r'^\s*(?:the|a|an)\s+', '', cleaned, flags=re.I).strip(' .,:?!')
+    return clean_query(cleaned) if cleaned else original
 
 
 def requested_search(text, history=()):
@@ -393,13 +447,191 @@ def live_head(text):
     return re.sub(r'^(?:the|a|an)\s+', '', head, flags=re.I) or original
 
 
+# A date the user named themselves ("on 4th December", "December 4th", "3 Dec 2026").
+NAMED_DATE = re.compile(rf'\b(?:\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{MONTH}|'
+                        rf'{MONTH}\s+\d{{1,2}}(?:st|nd|rd|th)?)\b', re.I)
+SPOKEN_DATE = re.compile(
+    r'\b(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|'
+    r'twelfth|thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|'
+    rf'nineteenth|twentieth|thirtieth)\s+(?:of\s+)?{MONTH}\b|'
+    rf'\b{MONTH}\s+(?:the\s+)?(?:first|second|third|fourth|fifth|sixth|seventh|eighth|'
+    r'ninth|tenth|eleventh|twelfth|thirteenth|fourteenth|fifteenth|sixteenth|'
+    r'seventeenth|eighteenth|nineteenth|twentieth|thirtieth)\b', re.I)
+
+
+def dated_question(text):
+    """True when the question already names the day it is about."""
+    return bool(NAMED_DATE.search(text or '') or SPOKEN_DATE.search(text or ''))
+
+
 def live_query(query, today):
     """Search-engine form of a live question: no scaffolding and an explicit date, so
     a stale page from an earlier year does not rank first. "What is the today's dollar
     rate in Bangladesh" -> "dollar rate in Bangladesh 5 December 2026".
+
+    v1 run: "the exchange rate of Bitcoin in US dollar on 4th December" was sent as
+    "... on 4th December 6 December 2026". Tavily then answered "no source gives a
+    price for 6 December", and Aiden said he had no rate for a day nobody asked about.
+    A question that names its own date keeps it and only gains the year.
     """
     head, sep, topic = query.partition(' — topic: ')
-    return f'{live_head(head)}{sep}{topic} {today.day} {today:%B %Y}'[:256].strip()
+    body = f'{live_head(head)}{sep}{topic}'.strip()
+    if dated_question(body):
+        year = str(today.year)
+        return (body if re.search(r'\b(?:19|20)\d{2}\b', body) else f'{body} {year}')[:256].strip()
+    return f'{body} {today.day} {today:%B %Y}'[:256].strip()
+
+
+# ---- Session search cache ------------------------------------------------------------
+# One conversation asks the same live question in several wordings ("Can you tell me what
+# is the today's exchange rate of US dollar to BDT?" / "okay what is the today's exchange
+# rate of us dollar to bdt"). Those must reach the same cache entry, so a query is reduced
+# to a canonical key: spoken scaffolding and filler removed, currencies folded onto their
+# code, spoken dates onto one form. Word ORDER is kept, because "usd to bdt" and
+# "bdt to usd" are different questions.
+CURRENCY_ALIASES = {
+    'usd': 'usd', 'us dollar': 'usd', 'u s dollar': 'usd', 'american dollar': 'usd',
+    'us$': 'usd', 'dollar': 'usd', 'dollars': 'usd', 'bucks': 'usd',
+    'bdt': 'bdt', 'taka': 'bdt', 'takas': 'bdt', 'bangladeshi taka': 'bdt',
+    'eur': 'eur', 'euro': 'eur', 'euros': 'eur',
+    'gbp': 'gbp', 'pound': 'gbp', 'pounds': 'gbp', 'pound sterling': 'gbp',
+    'jpy': 'jpy', 'yen': 'jpy', 'cny': 'cny', 'yuan': 'cny', 'rmb': 'cny',
+    'inr': 'inr', 'rupee': 'inr', 'rupees': 'inr', 'indian rupee': 'inr',
+    'pkr': 'pkr', 'lkr': 'lkr', 'npr': 'npr',
+    'php': 'php', 'peso': 'php', 'pesos': 'php', 'philippine peso': 'php',
+    'sar': 'sar', 'riyal': 'sar', 'riyals': 'sar',
+    'aed': 'aed', 'dirham': 'aed', 'dirhams': 'aed',
+    'btc': 'btc', 'bitcoin': 'btc', 'bitcoins': 'btc',
+    'eth': 'eth', 'ethereum': 'eth', 'usdt': 'usdt', 'tether': 'usdt',
+    'cad': 'cad', 'aud': 'aud', 'sgd': 'sgd', 'hkd': 'hkd', 'chf': 'chf',
+    'krw': 'krw', 'thb': 'thb', 'baht': 'thb', 'myr': 'myr', 'ringgit': 'myr',
+}
+# Longest alias first, so "us dollar" wins over "dollar".
+_CURRENCY_RE = re.compile(
+    r'\b(?:' + '|'.join(re.escape(k) for k in
+                        sorted(CURRENCY_ALIASES, key=len, reverse=True)) + r')\b', re.I)
+MONTH_NUMBER = {'jan': 1, 'feb': 2, 'mar': 3, 'apr': 4, 'may': 5, 'jun': 6,
+                'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12}
+ORDINAL_WORDS = {
+    'first': 1, 'second': 2, 'third': 3, 'fourth': 4, 'fifth': 5, 'sixth': 6,
+    'seventh': 7, 'eighth': 8, 'ninth': 9, 'tenth': 10, 'eleventh': 11, 'twelfth': 12,
+    'thirteenth': 13, 'fourteenth': 14, 'fifteenth': 15, 'sixteenth': 16,
+    'seventeenth': 17, 'eighteenth': 18, 'nineteenth': 19, 'twentieth': 20,
+    'twenty first': 21, 'twenty second': 22, 'twenty third': 23, 'twenty fourth': 24,
+    'twenty fifth': 25, 'twenty sixth': 26, 'twenty seventh': 27, 'twenty eighth': 28,
+    'twenty ninth': 29, 'thirtieth': 30, 'thirty first': 31}
+_ORDINAL_RE = re.compile(r'\b(' + '|'.join(sorted(ORDINAL_WORDS, key=len, reverse=True))
+                         + r')\b', re.I)
+# "4th December" / "December 4th" / "december 4 2026" -> "date:4-12".
+_DAY_MONTH = re.compile(rf'\b(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?({MONTH})\b', re.I)
+_MONTH_DAY = re.compile(rf'\b({MONTH})\s+(\d{{1,2}})(?:st|nd|rd|th)?\b', re.I)
+# Noise that differs between two spoken versions of one question but means nothing.
+KEY_STOPWORDS = frozenset(
+    'a an the of for in on at to into is are was were be been am do does did '
+    'what whats which who whose how much many me my you your i we us it its this that '
+    'can could would will shall should please tell give show find get know say about '
+    'okay ok now so and or but um umm uh uhh well hey today todays current currently '
+    'right just actually really latest value values rate rates price prices exchange '
+    'conversion convert worth cost costs quote quotes'.split())
+
+
+def _shifted_day(today, delta):
+    from datetime import date, timedelta
+    day = date(today.year, today.month, today.day) + timedelta(days=delta)
+    return f'{day.day} {day:%B}'.lower()      # the key is built from lowercased text
+
+
+def search_key(query, today=None):
+    """Canonical identity of a search query, for the per-session cache.
+
+    Two spoken wordings of one question must produce the same key, while a genuinely
+    different question must not. Currencies are folded onto their code, dates onto
+    `date:<day>-<month>`, and pure scaffolding is dropped; the remaining order is kept,
+    because "usd to bdt" and "bdt to usd" are different questions.
+    """
+    head, _sep, topic = str(query or '').lower().partition(' — topic: ')
+    text = f'{head} {topic}'
+    if today is not None:
+        # "today", "right now", "at the moment" and "currently" all ask about the same
+        # day, so "bitcoin price today" and "the bitcoin price right now" are one
+        # question and must not be searched twice.
+        text = re.sub(r"\b(?:today(?:'s|’s)?|right\s+now|at\s+the\s+moment|now|"
+                      r"currently|current|at\s+present|this\s+moment)\b",
+                      _shifted_day(today, 0), text)
+        text = re.sub(r"\byesterday(?:'s|’s)?\b", _shifted_day(today, -1), text)
+    text = _ORDINAL_RE.sub(lambda m: str(ORDINAL_WORDS[m.group(1).lower()]), text)
+
+    def day_month(m):
+        return f' date:{int(m.group(1))}-{MONTH_NUMBER.get(m.group(2)[:3].lower(), 0)} '
+
+    def month_day(m):
+        return f' date:{int(m.group(2))}-{MONTH_NUMBER.get(m.group(1)[:3].lower(), 0)} '
+
+    text = _DAY_MONTH.sub(day_month, text)
+    text = _MONTH_DAY.sub(month_day, text)
+    text = _CURRENCY_RE.sub(lambda m: f' {CURRENCY_ALIASES[m.group(0).lower()]} ', text)
+    tokens = re.findall(r"date:\d+-\d+|[^\W_]+(?:['’][^\W_]+)?", text)
+    dates = sorted({t for t in tokens if t.startswith('date:')})
+    words = []
+    for token in tokens:
+        if token.startswith('date:'):
+            continue            # dates are appended last, so their position cannot matter
+        # "what's" / "today’s" must reduce to the same stopword as "whats" / "todays".
+        word = re.sub(r"['’]s\b", 's', token).replace('’', "'").replace("'", '')
+        if word in KEY_STOPWORDS:
+            continue
+        # A bare year next to an explicit date is noise ("4 December 2026").
+        if dates and re.fullmatch(r'(?:19|20)\d{2}', word):
+            continue
+        if not words or words[-1] != word:   # "dollar rate ... dollar" collapses
+            words.append(word)
+    return ' '.join(words + dates)
+
+
+# 0 = keep a result for the whole conversation (what the demo asks for); >0 = seconds.
+SEARCH_CACHE_TTL = float(os.environ.get('AIDEN_SEARCH_CACHE_TTL', '0'))
+SEARCH_CACHE_MAX = int(os.environ.get('AIDEN_SEARCH_CACHE_MAX', '32'))
+
+
+class SearchCache:
+    """Successful web-search results for one conversation, keyed by `search_key`.
+
+    Only `status == 'ok'` results are stored: an error or an empty result must be
+    retried, never remembered. Entries expire after `ttl` seconds (0 = never, i.e. for
+    the lifetime of the session) and the oldest is evicted past `limit`.
+    """
+
+    def __init__(self, ttl=None, limit=None, clock=time.monotonic):
+        self.ttl = SEARCH_CACHE_TTL if ttl is None else float(ttl)
+        self.limit = SEARCH_CACHE_MAX if limit is None else int(limit)
+        self.clock = clock
+        self.entries = {}          # key -> {'query', 'result', 'at'}
+        self.hits = self.misses = 0
+
+    def get(self, query, today=None):
+        """(entry, key) for a usable hit, else (None, key)."""
+        key = search_key(query, today)
+        entry = self.entries.get(key) if key else None
+        if entry is not None and self.ttl > 0 and self.clock() - entry['at'] > self.ttl:
+            self.entries.pop(key, None)
+            entry = None
+        if entry is None:
+            self.misses += 1
+            return None, key
+        self.hits += 1
+        return entry, key
+
+    def put(self, key, query, result):
+        if not key or not isinstance(result, dict) or result.get('status') != 'ok':
+            return None
+        self.entries.pop(key, None)
+        self.entries[key] = {'query': query, 'result': result, 'at': self.clock()}
+        while len(self.entries) > max(1, self.limit):
+            self.entries.pop(next(iter(self.entries)))
+        return key
+
+    def age(self, entry):
+        return round(self.clock() - entry['at'], 1)
 
 
 def tools_for_turn(tools, text, history=()):
@@ -622,6 +854,9 @@ class Connection:
         self.asr_revision = 0
         self.finishing = set()
         self.fragment = None   # held "Wait, actually," awaiting the rest of the sentence
+        # Answers to live questions already searched in this conversation. Asking the
+        # same thing again is answered from the first result instead of a new search.
+        self.searches = SearchCache()
 
     async def send(self, kind, **payload):
         if not self.ws.closed:
@@ -694,33 +929,53 @@ class Connection:
         history = self.history_messages()
         available = tools_for_turn(self.demo.brain.tools, r.text, history)
         try:
+            today = datetime.now().astimezone().date()
             raw_query = requested_search(r.text, history)
             search_query = raw_query
+            forced = bool(search_query and FORCE_REFRESH.search(r.text))
+            if forced:
+                # "check again the dollar rate" searches for the rate, not for "again".
+                search_query = strip_refresh(search_query) or search_query
             if search_query and (needs_live_data(r.text) or needs_live_data(search_query)):
-                search_query = live_query(search_query, datetime.now().astimezone().date())
+                search_query = live_query(search_query, today)
             offered = [t['function']['name'] for t in available]
+            # A forced refresh still computes the key, so the new result REPLACES the
+            # stale entry instead of leaving it to be served to the next question.
+            cached, cache_key = ((None, search_key(search_query, today)) if forced
+                                 else (None, None) if not search_query
+                                 else self.searches.get(search_query, today))
             self.log.event('ROUTE', r.text, epoch=r.epoch, tools=offered,
                            live_data=needs_live_data(r.text), raw_query=raw_query,
-                           search_query=search_query,
+                           search_query=search_query, cache_key=cache_key or None,
+                           cache=('hit' if cached else 'refresh requested' if forced
+                                  else 'miss' if search_query else None),
                            web_search_configured=bool(getattr(self.demo, 'web_search', None)),
                            history_turns=len(self.history))
             if search_query and any(t['function']['name'] == 'web_search' for t in available):
-                print(f'[search {r.epoch}] query={search_query!r}', flush=True)
                 call = {'type': 'function', 'function': {'name': 'web_search',
                                                          'arguments': {'query': search_query}}}
-                ack = 'I’ll check the web.'
-                public.append(ack)
-                r.speech.put_nowait(ack)
-                results = await self.resolve_tools(r, [call])
-                if results is None:
-                    return
-                available = []  # summarize the result; never start a second search here
-                if results[0]['status'] != 'ok':
-                    notice = 'I couldn’t verify that with web search right now.'
-                    public.append(notice)
-                    r.speech.put_nowait(notice)
-                    await self.complete(r, audio, public)
-                    return
+                if cached is not None:
+                    # Same question, already answered in this conversation: reuse the
+                    # first result instead of paying for (and waiting on) a new search.
+                    if await self.reuse_search(r, call, cached) is None:
+                        return
+                    available = []
+                else:
+                    print(f'[search {r.epoch}] query={search_query!r}', flush=True)
+                    ack = 'I’ll check the web.'
+                    public.append(ack)
+                    r.speech.put_nowait(ack)
+                    results = await self.resolve_tools(r, [call])
+                    if results is None:
+                        return
+                    available = []  # summarize the result; never start a second search here
+                    self.searches.put(cache_key, search_query, results[0])
+                    if results[0]['status'] != 'ok':
+                        notice = 'I couldn’t verify that with web search right now.'
+                        public.append(notice)
+                        r.speech.put_nowait(notice)
+                        await self.complete(r, audio, public)
+                        return
             tts = getattr(self.demo, 'tts', None)
 
             def pause():
@@ -805,6 +1060,33 @@ class Connection:
         finally:
             audio.cancel()
 
+    async def reuse_search(self, r, call, entry):
+        """Answer from a search this conversation already ran.
+
+        The cached call and result are put into the turn exactly as a live search
+        would, so the thinker sees the same sources and cannot contradict what it
+        said the first time. No Tavily request, no "I'll check the web." preamble.
+        """
+        result = entry['result']
+        age = self.searches.age(entry)
+        self.log.event('TOOL', 'web_search cache hit', epoch=r.epoch,
+                       args=call['function']['arguments'], age_s=age,
+                       first_query=entry['query'], status=result.get('status'))
+        print(f'[search {r.epoch}] cache hit age={age}s '
+              f'query={call["function"]["arguments"]["query"]!r}', flush=True)
+        await self.send('tool', stage='pending', name='web_search',
+                        args=call['function']['arguments'], epoch=r.epoch, cached=True)
+        await self.input_clear.wait()
+        if self.reply is not r:
+            return None
+        r.messages.append({'role': 'assistant', 'content': r.played if not r.messages else '',
+                           'tool_calls': [call]})
+        r.messages.append({'role': 'tool', 'content': json.dumps(result, ensure_ascii=False)})
+        await self.send('tool', stage='ready', name='web_search', result=result,
+                        epoch=r.epoch, cached=True, age_s=age)
+        await self.send('state', state='thinking', epoch=r.epoch)
+        return [result]
+
     async def resolve_tools(self, r, calls):
         r.holding = True
         await self.send('state', state='hold', epoch=r.epoch)
@@ -817,7 +1099,19 @@ class Connection:
             t0 = time.monotonic()
             self.log.event('TOOL', f"{f['name']} called", epoch=r.epoch, args=f['arguments'])
             if f['name'] == 'web_search' and self.demo.web_search:
-                result = await self.demo.web_search(f['arguments']['query'])
+                # The model can also ask for a search itself; the same question must
+                # not be bought twice just because it arrived by this path.
+                query = f['arguments']['query']
+                # Same date context as generate(), so one question cannot end up
+                # stored under two keys depending on which path issued it.
+                entry, key = self.searches.get(query, datetime.now().astimezone().date())
+                if entry is not None:
+                    self.log.event('TOOL', 'web_search cache hit', epoch=r.epoch,
+                                   args=f['arguments'], age_s=self.searches.age(entry),
+                                   first_query=entry['query'], source='model tool call')
+                    return entry['result']
+                result = await self.demo.web_search(query)
+                self.searches.put(key, query, result)
             else:
                 await asyncio.sleep(self.demo.tool_delay)
                 result = demo_tool(call)
@@ -1154,6 +1448,17 @@ class Connection:
             if held and time.monotonic() - held['t'] <= FRAGMENT_MAX:
                 text, words = f"{held['text']} {text}", held['words'] + words
                 self.log.event('JOIN', text, utt=mic.name, held=held['text'])
+            if stop_only(text):
+                # "Okay, stop." / "Please wait." is only ever a stop: cut the reply if
+                # one is running and say nothing. It used to be held as filler and then
+                # answered ("Got it. I'll stop there.") once the hold expired.
+                self.log.event('ROUTE', text, utt=mic.name, decision='stop request',
+                               epoch=overlap.epoch if overlap else None)
+                if overlap and self.reply is overlap:
+                    await self.cancel('voice stop request')
+                await self.send('floor', control='<|yield|>', source='stop request', text=text,
+                                epoch=overlap.epoch if overlap else None)
+                return
             if is_fragment(text):
                 self.log.event('ROUTE', text, utt=mic.name, decision='held fragment',
                                why='filler only, waiting for the rest')
@@ -1162,12 +1467,6 @@ class Connection:
                 frag = self.fragment = {'text': text, 'words': words, 't': time.monotonic()}
                 await self.send('floor', control='<|wait|>', source='holding for the rest', text=text)
                 self.spawn(self.flush_fragment(frag))
-                return
-            if overlap and STOP_REQUEST.fullmatch(utterance_text(text)):
-                self.log.event('ROUTE', text, utt=mic.name, decision='stop request',
-                               epoch=overlap.epoch)
-                if self.reply is overlap:
-                    await self.cancel('voice stop request')
                 return
             interrupts = bool(overlap and self.reply is overlap)
             self.log.event('ROUTE', text, utt=mic.name,

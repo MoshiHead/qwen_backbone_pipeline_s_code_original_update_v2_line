@@ -145,6 +145,37 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(kw['instruct'], [tts_engine.INSTRUCT] * 3)
         self.assertEqual(len(eng.synth_batch(['a', 'b', 'c'])[0]), 3)
 
+    def test_the_token_cap_is_sized_from_the_clause(self):
+        """v1 run: the five words "you need. How about you?" ran to the flat 256-token
+        cap and produced 20.4 s of audio in 9.7 s, which the client saw as a 4.1 s
+        playback gap. The cap now follows the text, and never clips a real clause."""
+        budget = tts_engine.token_budget
+        short = budget('you need. How about you?')
+        self.assertLess(short, tts_engine.MAX_NEW_TOKENS)
+        # 5 words is well under 20 s of speech: ~3 s of room is plenty, 21 s is not.
+        self.assertLessEqual(short / tts_engine.FRAMES_PER_SECOND, 6)
+        self.assertGreaterEqual(short, tts_engine.MIN_NEW_TOKENS)
+        # Every real clause of the v1 run must still fit, with its measured duration.
+        for text, spoken_s in (("I'm doing well,", 1.44),
+                               ('My name is Aiden.', 1.76),
+                               ('The sources show rates for other dates in December,', 3.12),
+                               ('ranging from about 124.27 to 125.73 BDT per USD,', 8.88),
+                               ('two sources. Exchange Rates UK listed it at $45,339.57 '
+                                'per Bitcoin, while', 10.08)):
+            with self.subTest(text=text):
+                self.assertGreaterEqual(budget(text) / tts_engine.FRAMES_PER_SECOND, spoken_s)
+                self.assertLessEqual(budget(text), tts_engine.MAX_NEW_TOKENS)
+        self.assertEqual(budget(''), tts_engine.MIN_NEW_TOKENS)
+        self.assertEqual(budget('word ' * 200), tts_engine.MAX_NEW_TOKENS)
+
+    def test_the_batch_cap_covers_the_longest_clause(self):
+        eng, _rep, _ = self.load({self.small: {'instruct': 'used'}, self.large: {}})
+        short, long = 'Yes.', 'ranging from about 124.27 to 125.73 BDT per USD,'
+        eng.synth_batch([short, long])
+        self.assertEqual(eng.tts.calls[-1]['max_new_tokens'], tts_engine.token_budget(long))
+        eng.synthesize(short)
+        self.assertEqual(eng.tts.calls[-1]['max_new_tokens'], tts_engine.token_budget(short))
+
     def test_candidates_from_env(self):
         with mock.patch.dict(os.environ, {'AIDEN_TTS_MODEL': self.small,
                                           'AIDEN_TTS_FALLBACK_MODEL': self.large}):

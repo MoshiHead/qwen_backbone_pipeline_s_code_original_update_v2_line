@@ -38,9 +38,35 @@ import gpu_monitor
 
 INSTRUCT = ('Lively, warm, conversational American English. Natural pacing, '
             'a slight smile in the voice, clear articulation.')
+# Speech tokens are emitted at 12 Hz, so 256 tokens is ~21 s of audio for ANY clause.
+# v1 run: the five words "you need. How about you?" ran to that cap and produced a
+# 20.4 s clip that took 9.7 s to synthesise, which the client logged as a 4.1 s
+# playback gap. The cap is now sized from the text instead of being a flat maximum.
 MAX_NEW_TOKENS = 256
+MIN_NEW_TOKENS = 48
+FRAMES_PER_SECOND = 12.0
+# Measured on the v1 clauses: ~0.40 s per spoken word, plus 0.25 s for each digit
+# ("45,339.57" is read out far slower than one word), plus 0.8 s of head/tail room.
+SECONDS_PER_WORD = 0.40
+SECONDS_PER_DIGIT = 0.25
+SECONDS_FIXED = 0.8
+SAFETY = 1.6                 # generous: the budget must never clip real speech
 PROBE_TEXT = 'Hello there, how are you today?'
 PROBE_SEED = 1234
+
+
+def token_budget(text):
+    """Upper bound of speech tokens for one clause, in [MIN_NEW_TOKENS, MAX_NEW_TOKENS].
+
+    Sized so a normal clause is never clipped (the longest real clause in the v1 run,
+    "ranging from about 124.27 to 125.73 BDT per USD" at 8.9 s, stays well inside)
+    while a degenerate repeat loop stops instead of filling the whole 21 s window.
+    """
+    words = len(str(text or '').split())
+    digits = sum(c.isdigit() for c in str(text or ''))
+    seconds = SECONDS_FIXED + words * SECONDS_PER_WORD + digits * SECONDS_PER_DIGIT
+    tokens = int(seconds * SAFETY * FRAMES_PER_SECOND)
+    return max(MIN_NEW_TOKENS, min(MAX_NEW_TOKENS, tokens))
 
 
 class CandidateRejected(Exception):
@@ -97,19 +123,24 @@ class TTSEngine:
         self.report = {}
 
     # ------------------------------------------------------------------ synthesis
-    def _kwargs(self, n=None):
+    def _kwargs(self, n=None, max_new_tokens=None):
         kw = {'language': 'English' if n is None else ['English'] * n,
               'speaker': self.speaker if n is None else [self.speaker] * n,
-              'max_new_tokens': MAX_NEW_TOKENS, 'do_sample': False}
+              'max_new_tokens': max_new_tokens or MAX_NEW_TOKENS, 'do_sample': False}
         if self.instruct is not None:
             kw['instruct'] = self.instruct if n is None else [self.instruct] * n
         return kw
 
     def synthesize(self, text):
-        return self.tts.generate_custom_voice(text=text, **self._kwargs())
+        return self.tts.generate_custom_voice(text=text,
+                                              **self._kwargs(max_new_tokens=token_budget(text)))
 
     def synth_batch(self, texts):
-        return self.tts.generate_custom_voice(text=list(texts), **self._kwargs(len(texts)))
+        texts = list(texts)
+        # One call, one cap: the longest clause in the batch sets it.
+        budget = max((token_budget(t) for t in texts), default=MAX_NEW_TOKENS)
+        return self.tts.generate_custom_voice(text=texts,
+                                              **self._kwargs(len(texts), max_new_tokens=budget))
 
     # ------------------------------------------------------------------ loading
     def load(self):

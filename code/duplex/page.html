@@ -333,9 +333,11 @@ function turnChips(r){
 }
 function toolEvent(m){
   if(m.name!=='web_search'){note(`tool ${m.stage} · ${m.name} ${JSON.stringify(m.args||m.result)}`);return;}
-  if(m.stage==='pending'){note('Tavily searching · '+m.args.query);return;}
+  if(m.stage==='pending'){note(m.cached?'Reusing earlier search · '+m.args.query
+    :'Tavily searching · '+m.args.query);return;}
   if(m.result.status!=='ok'){note('Tavily · '+(m.result.reason||'No results'));return;}
-  const row=note('Tavily sources:');
+  const row=note(m.cached?`Tavily sources (reused, ${Math.round(m.age_s||0)} s old):`
+    :'Tavily sources:');
   for(const source of m.result.results){
     let url;try{url=new URL(source.url);}catch(e){continue;}
     if(!['https:','http:'].includes(url.protocol))continue;
